@@ -1,3 +1,100 @@
+# Hermes Antigravity DirectSDK（常驻进程池优化版）
+
+> 基于 [soyelmismo/hermes-antigravity-subscription](https://github.com/soyelmismo/hermes-antigravity-subscription)（`v1.0.36`，MIT 协议）二次优化的 [Hermes Agent](https://hermes-agent.nousresearch.com) 模型提供方插件。  
+> **100% 走 Google 官方 `agy` CLI 子进程合规路线**，原生支持多模态识图，并新增 **常驻 `agy` 进程视图池**，彻底消除多轮对话与工具调用中反复重启 `agy` 进程带来的 ~3.3 秒/轮冷启动延迟。
+
+---
+
+## 一、本分支的核心改动（What's Changed）
+
+### 1. 常驻 `agy` 子进程视图池（`_PooledAntigravityClientView`）
+- **原版痛点**：Hermes 的流式请求路径（`chat_completion_helpers.py`）在每次调用模型时都会新建一个临时请求客户端（`shared=False`），并在单轮结束后调用 `close()`。对普通 HTTP 连接池来说这几乎零开销，但对 `agy` 子进程插件来说，每次 `close()` 都会直接杀掉 318MB 的 `agy` 进程，导致下一轮被迫重新拉起进程并执行 `--conversation` 握手，**每轮白白多消耗 2.8~3.8 秒**（一次 8 轮工具调用任务会多等约 25 秒）。
+- **本分支优化**（仅修改 `__init__.py`，**零修改 Hermes 核心源码**）：
+  - 仿照 Hermes 自身的 `HTTPTransport` 连接池设计，在插件入口层引入线程安全的 `_PooledAntigravityClientView` 视图池；
+  - Hermes 每轮调用 `create_client()` 时返回轻量视图，`view.close()` 仅关闭视图、**不杀死底层活着的 `agy` 进程**；
+  - 同一会话的后续轮次（尤其是多步工具调用、Skill 读取、MCP 检索）直接复用同一个 `agy` PID，跳过冷启动握手；
+  - 完整保留原版 **900 秒（15 分钟）空闲自动回收**、**`atexit` 退出清理** 与 **并发线程锁保护**，不泄漏内存，也不影响 `hermes update` 升级。
+- **实测对比（`agy 1.5.25` + `gemini-4-hydrogen-medium`）**：
+  - 首次冷启动（Turn 1）：~7.9s ~ 9.1s（拉起 `agy` 并完成初始化）
+  - 后续轮次（Turn 2+，复用同一 PID）：**~2.03s**（原版需 ~6.5s ~ 11s），体感接近直连 HTTP API。
+
+---
+
+## 二、核心功能与合规特性
+
+- **严格合规路线**：直接驱动官方未修改的 `agy` CLI 二进制（`--input-format stream-json --output-format stream-json`），**绝不提取、解密或中转 OAuth Token**，不传递 `--dangerously-skip-permissions`。
+- **避开 4 倍额度坑**：默认关闭自定义 `--agent`（`agy 1.5.17+` 对 `--agent` 按 4 倍额度计费），默认按 1 倍正常订阅额度计费。
+- **原生多模态识图 / 音视频**：支持本地绝对路径、`file://` 与公网图片/音视频 URL（上限 25MB），通过精确的 `read_file(<path>)` 权限规则由 `agy` 原图上传，不降级、不依赖外部转述模型。
+- **完整兼容 Hermes 生态**：所有 Hermes Skill、MCP 服务器、工具调用（`<tool_call>` 流式解析与 JSON 自动修复）、记忆文件（`SOUL.md` / `MEMORY.md` / `USER.md`）均由 Hermes 宿主机执行，与 `agy` 无缝配合。
+- **高缓存命中与额度可见**：支持 `--conversation` 增量续传（实测多轮 Prompt 缓存命中率 90%~96%）、支持 `/usage` 0 消耗查询订阅剩余额度、动态从 `agy models` 发现账号可用模型（Gemini / Claude 等）。
+
+---
+
+## 三、快速安装与配置
+
+### 前置条件
+- Hermes Agent `>= 0.21.4`
+- 已安装并登录官方 Google Antigravity CLI（`agy >= 1.5.16`，推荐最新版）：
+  ```bash
+  curl -fsSL https://antigravity.google/cli/install.sh | bash
+  agy            # 按提示完成 Google OAuth 登录
+  agy models     # 查看当前账号可用模型
+  ```
+
+### 一键安装本优化版插件
+```bash
+hermes plugins install https://github.com/lxsxyxjh/hermes-antigravity-subscription
+hermes plugins enable antigravity-subscription-directsdk
+```
+
+### 配置 `~/.hermes/config.yaml`
+```yaml
+model:
+  provider: antigravity-subscription-directsdk
+  default: gemini-4-hydrogen   # 也可按 agy models 替换为 gemini-4-neon / claude-sonnet-5-5 等
+
+agent:
+  reasoning_effort: medium
+  vision_capability_first: true  # 确保图片直接走原生视觉通道
+```
+
+如使用 systemd 常驻运行（无交互 Shell），建议在 `~/.hermes/.env` 中显式指定 `agy` 路径：
+```env
+ANTIGRAVITY_COMMAND=/home/ubuntu/.local/bin/agy
+```
+
+---
+
+## 四、English Summary
+
+This repository is a performance-enhanced fork of [soyelmismo/hermes-antigravity-subscription](https://github.com/soyelmismo/hermes-antigravity-subscription) (`v1.0.36`, MIT) for **Hermes Agent**.
+
+### What's Changed
+- **Persistent `agy` Worker Pooling (`_PooledAntigravityClientView` in `__init__.py`)**:
+  - Hermes's streaming loop creates a per-request client (`shared=False`) and calls `close()` after every turn, which previously killed the live 318MB `agy` subprocess and added ~3.3s cold-start respawn overhead on every tool-call turn.
+  - This fork introduces a thread-safe per-request client view (mirroring Hermes's own `HTTPTransport` pooling) so `view.close()` leaves the healthy `agy` subprocess alive for subsequent turns, cutting Turn 2+ latency from ~9s down to **~2.0s** with **zero modifications to Hermes core**.
+  - Keeps upstream's 900s idle worker reaper, `atexit` cleanup, and concurrency locks intact.
+
+### Key Features
+- **ToS-Compliant `agy` Subprocess Wrapper**: Uses the unmodified official `agy` CLI; never extracts/replays OAuth tokens; keeps custom `--agent` disabled by default to avoid 4x quota billing on `agy 1.5.17+`.
+- **Native Multimodal Vision**: Materializes local/remote images (<= 25MB) and uploads real pixels via `agy` native `read_file` allowlisting.
+- **Full Hermes Compatibility**: Works with all Hermes Skills, MCP servers, streaming tool calls, `/usage` quota tracking, and dynamic `agy models` discovery.
+
+### Quick Install
+```bash
+hermes plugins install https://github.com/lxsxyxjh/hermes-antigravity-subscription
+hermes plugins enable antigravity-subscription-directsdk
+```
+
+---
+
+## 五、原项目致谢与上游技术文档（Upstream Project）
+
+本插件核心架构、流式解析、多模态管线与完整测试均源自上游项目 **[soyelmismo/hermes-antigravity-subscription](https://github.com/soyelmismo/hermes-antigravity-subscription)**（MIT License），在此向原作者致谢。
+
+<details>
+<summary>点击展开上游原版完整 README（Original Upstream Documentation）</summary>
+
 # Antigravity Subscription DirectSDK Provider for Hermes Agent
 
 > [!WARNING]
@@ -387,3 +484,5 @@ second.
 ## License
 
 MIT
+
+</details>
