@@ -139,14 +139,78 @@ def _full_send_splitting_enabled(model: str) -> bool:
     return full_send_segment_budget(model) is not None
 
 
+
+# ---------------------------------------------------------------------------
+# Persistent worker pool across Hermes per-request streaming clients.
+# Hermes creates a fresh request_client (shared=False) and calls close() on it
+# after every single streaming turn (chat_completion_helpers.py), which works
+# for HTTP clients sharing an HTTPTransport pool, but kills a 318MB agy
+# subprocess every turn (~3.3s wasted per turn). This facade mirrors Hermes's
+# own HTTPTransport pooling: view.close() is a no-op for the pooled client,
+# while AntigravityClient's built-in 900s idle timer + atexit still reap idle
+# workers cleanly.
+# ---------------------------------------------------------------------------
+import atexit as _atexit
+import threading as _pool_threading
+
+_POOL_LOCK = _pool_threading.Lock()
+_POOLED_CLIENTS: dict[tuple[Any, ...], Any] = {}
+
+
+def _shutdown_pooled_clients() -> None:
+    with _POOL_LOCK:
+        clients = list(_POOLED_CLIENTS.values())
+        _POOLED_CLIENTS.clear()
+    for client in clients:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+_atexit.register(_shutdown_pooled_clients)
+
+
+class _PooledAntigravityClientView:
+    """Per-request facade whose close() leaves the pooled agy worker alive."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.is_closed = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def close(self) -> None:
+        self.is_closed = True
+
+    def __enter__(self) -> "_PooledAntigravityClientView":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
 class AntigravitySubscriptionDirectSDKProfile(ProviderProfile):
     """Google Antigravity Subscription DirectSDK provider profile."""
 
     def create_client(self, **client_kwargs: Any) -> Any:
-        """Create the Antigravity client facade."""
+        """Return a per-request view backed by a persistent pooled AntigravityClient."""
         from .client import AntigravityClient
 
-        return AntigravityClient(**client_kwargs)
+        if client_kwargs.get("cwd"):
+            return AntigravityClient(**client_kwargs)
+
+        pool_key = (
+            client_kwargs.get("command") or "",
+            tuple(client_kwargs.get("args") or ()),
+            client_kwargs.get("base_url") or "",
+        )
+        with _POOL_LOCK:
+            inner = _POOLED_CLIENTS.get(pool_key)
+            if inner is None or getattr(inner, "is_closed", False) or getattr(inner, "_cancelled", False):
+                inner = AntigravityClient(**client_kwargs)
+                _POOLED_CLIENTS[pool_key] = inner
+        return _PooledAntigravityClientView(inner)
 
     def supported_reasoning_efforts(
         self, model: str | None
