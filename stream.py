@@ -1167,6 +1167,7 @@ class AntigravityStream(Iterator[Any]):
         hallucinated_tool_result = False
         hallucination_tail = ""
         success = False
+        history_recorded = False
 
         def _saw_hallucinated_tool_result(text: str) -> bool:
             nonlocal hallucination_tail
@@ -1895,14 +1896,29 @@ class AntigravityStream(Iterator[Any]):
                     sample_key=self.delivery_sample_key,
                 )
 
-            # Mark turn finished BEFORE yielding finish_reason/usage: agy has
-            # already emitted its terminal result event and is idle for the next
-            # turn. Consumers (e.g. Hermes relay_llm) that break on finish_reason
-            # or call stream.close() after the usage chunk without stepping into
-            # StopIteration would otherwise see _finished=False and kill the
-            # healthy persistent agy worker on every single turn.
+            # Mark turn finished AND record worker history BEFORE yielding
+            # finish_reason/usage: agy has already emitted its terminal result
+            # event and is idle for the next turn. Consumers (e.g. Hermes
+            # relay_llm) that break on finish_reason or call stream.close()
+            # without stepping into StopIteration would otherwise leave
+            # _worker_history empty and force Turn 2 to kill & respawn agy.
+            history_recorded = False
             if not hallucinated_tool_result:
                 self._finished = True
+                if (self.is_worker and success and not self._interrupted
+                        and getattr(self.client, "_cancelled", False) is not True):
+                    _early_last_assistant = (
+                        None
+                        if (self._turn_mutated or self._corrections_sent > 0 or neutralized_tool_step)
+                        else {
+                            "content": "".join(self._emitted_content_parts).strip() or None,
+                            "tool_calls": list(self._emitted_tool_calls),
+                        }
+                    )
+                    self.client._update_worker_history(self.messages)
+                    if hasattr(self.client, "_set_last_worker_assistant"):
+                        self.client._set_last_worker_assistant(_early_last_assistant)
+                    history_recorded = True
 
             yield self._make_chunk(finish_reason=finish_reason)
 
@@ -1950,9 +1966,10 @@ class AntigravityStream(Iterator[Any]):
                             "tool_calls": list(self._emitted_tool_calls),
                         }
                     )
-                    self.client._update_worker_history(self.messages)
-                    if hasattr(self.client, "_set_last_worker_assistant"):
-                        self.client._set_last_worker_assistant(last_assistant)
+                    if not history_recorded:
+                        self.client._update_worker_history(self.messages)
+                        if hasattr(self.client, "_set_last_worker_assistant"):
+                            self.client._set_last_worker_assistant(last_assistant)
                     self._release_worker_lock_once()
                 else:
                     self.close()
