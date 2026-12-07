@@ -1895,6 +1895,15 @@ class AntigravityStream(Iterator[Any]):
                     sample_key=self.delivery_sample_key,
                 )
 
+            # Mark turn finished BEFORE yielding finish_reason/usage: agy has
+            # already emitted its terminal result event and is idle for the next
+            # turn. Consumers (e.g. Hermes relay_llm) that break on finish_reason
+            # or call stream.close() after the usage chunk without stepping into
+            # StopIteration would otherwise see _finished=False and kill the
+            # healthy persistent agy worker on every single turn.
+            if not hallucinated_tool_result:
+                self._finished = True
+
             yield self._make_chunk(finish_reason=finish_reason)
 
             yield SimpleNamespace(
@@ -1903,8 +1912,6 @@ class AntigravityStream(Iterator[Any]):
                 model=self.model,
                 usage=turn_usage.as_chat_usage(),
             )
-            if not hallucinated_tool_result:
-                self._finished = True
         except Exception:
             # A turn that already set success=True at its result event can
             # still fail afterwards: _early_error surfacing in the post-loop
