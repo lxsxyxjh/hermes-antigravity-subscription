@@ -426,7 +426,7 @@ def _stream_download_to_cache(resp: Any, ext: str) -> Optional[tuple[str, str]]:
 
 
 def _materialize_media(
-    url_or_data: str, media_sink: Optional[set] = None
+    url_or_data: str, media_sink: Optional[set] = None, *, imageDigests: Optional[set] = None
 ) -> tuple[str, str]:
     """Materialize a media reference (data URL, local path, or remote URL)
     into a local file so the official `agy` CLI can resolve it natively.
@@ -463,7 +463,8 @@ def _materialize_media(
             if not ext:
                 logger.debug("Refused data URL mime with no media extension: %s", mime)
                 return "", ""
-            h = hashlib.sha256(raw).hexdigest()[:16]
+            digest = hashlib.sha256(raw).hexdigest()
+            h = digest[:16]
             cache_dir = _media_cache_dir()
             fpath = os.path.join(cache_dir, f"{h}{ext}")
             if not os.path.exists(fpath):
@@ -474,6 +475,8 @@ def _materialize_media(
                 except OSError as exc:
                     logger.debug("Failed to write materialized data URL media: %s", exc)
                     return "", ""
+            if imageDigests is not None and mime.startswith("image/"):
+                imageDigests.add(digest)
             return _register_materialized(fpath, _mime_kind(mime), media_sink)
         except Exception as exc:
             logger.debug("Failed to materialize base64 media data URL: %s", exc)
@@ -931,6 +934,7 @@ def _render_message_content(content: Any, media_sink: Optional[set] = None) -> s
         return _normalize_media_notes(rendered, media_sink)
     if isinstance(content, list):
         parts = []
+        imageDigests = set()
         for item in content:
             if isinstance(item, str):
                 cleaned = _clean_rendered_text(item)
@@ -960,7 +964,7 @@ def _render_message_content(content: Any, media_sink: Optional[set] = None) -> s
                     if not url_val and isinstance(item.get("url"), str):
                         url_val = item["url"]
                     if url_val:
-                        fpath, mtype = _materialize_media(url_val, media_sink)
+                        fpath, mtype = _materialize_media(url_val, media_sink, imageDigests=imageDigests)
                         if fpath:
                             parts.append(f"[{mtype}]({fpath})")
                         else:
@@ -978,7 +982,13 @@ def _render_message_content(content: Any, media_sink: Optional[set] = None) -> s
                     cleaned = _clean_rendered_text(str(item.get("text") or ""))
                     if cleaned:
                         parts.append(cleaned)
-        return _normalize_media_notes("\n".join(p for p in parts if p).strip(), media_sink)
+        rendered = "\n".join(p for p in parts if p).strip()
+        if imageDigests and "[Image attached at:" in rendered:
+            # Only suppress a gateway-generated note when the same image was materialized in this message.
+            root = os.path.join(get_hermes_home(), "cache", "documents", "native-inputs")
+            note = re.compile(r"(?m)^\[Image attached at: " + re.escape(root) + r"/([a-f0-9]{64})/[^/\n\]]+\][ \t]*$")
+            rendered = note.sub(lambda m: "" if m[1] in imageDigests else m[0], rendered)
+        return _normalize_media_notes(rendered, media_sink)
     return _normalize_media_notes(_clean_rendered_text(str(content)), media_sink)
 
 
